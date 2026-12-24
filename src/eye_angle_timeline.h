@@ -79,9 +79,16 @@ enum class EyeAngleQaGate : uint8_t {
   BodyFrame,
 };
 
+// The reason bits a run may set, from its reason_code_map: bits 1 to 32 in
+// every run, plus bit 64 (keypoint body-frame fallback) from v6 on.
+inline constexpr uint16_t kEyeAngleBaseReasonBits = 0x3F;
+inline constexpr uint16_t kEyeAngleFallbackReasonBit = 0x40;
+
 struct EyeAngleTimelineFrameQa {
   std::vector<uint8_t> valid_frame;
   std::vector<uint16_t> reason_codes;
+  // A row with a bit outside this set is never valid.
+  uint16_t known_reasons = kEyeAngleBaseReasonBits;
 };
 
 struct EyeAngleTimelineQaCounts {
@@ -151,7 +158,7 @@ EyeAngleTraceRole eyeAngleTraceRoleForField(const std::string& field_name);
 EyeAngleQaGate eyeAngleQaGateForField(const std::string& field_name);
 
 bool eyeAngleQaSampleValid(EyeAngleQaGate gate, bool valid_frame,
-                           uint16_t reason_codes);
+                           uint16_t reason_codes, uint16_t known_reasons);
 
 // Replaces every value whose governing QA is not valid with NaN. Row 0 of the
 // QA and of every field must be the same frame; rows without QA are not valid.

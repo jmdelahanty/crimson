@@ -201,6 +201,13 @@ bool WriteFixture(const std::filesystem::path& root,
          {"method", "ellipse_and_centroid_eye_angles"},
          {"method_version", "eye_angle_analysis.v5"},
          {"layout", "compact_dense_v2"},
+         {"reason_code_map",
+          {{"1", "detection_failure"},
+           {"2", "heading_invalid"},
+           {"4", "left_ellipse_invalid"},
+           {"8", "right_ellipse_invalid"},
+           {"16", "multiple_detections"},
+           {"32", "no_detection"}}},
          {"eye_angle_variant_schema", VariantSchema()}}}}));
 
   std::vector<std::string> names = {
@@ -267,6 +274,14 @@ bool WriteV7Fixture(const std::filesystem::path& root,
          {"method", "ellipse_and_centroid_eye_angles"},
          {"method_version", "eye_angle_analysis.v7"},
          {"layout", "compact_dense_v2"},
+         {"reason_code_map",
+          {{"1", "detection_failure"},
+           {"2", "heading_invalid"},
+           {"4", "left_ellipse_invalid"},
+           {"8", "right_ellipse_invalid"},
+           {"16", "multiple_detections"},
+           {"32", "no_detection"},
+           {"64", "body_frame_keypoint_fallback"}}},
          {"palette_run_completion_status", "complete"},
          {"stage_selector_eligible", true},
          {"source_base_keypoints_run", keypoint_run},
@@ -440,6 +455,21 @@ bool TestMissingQaChannels(const std::filesystem::path& root) {
     return repository ? std::string{} : error;
   };
   CHECK(refusal().empty());
+  // The run's reason_code_map must be one of Palette's two maps.
+  {
+    std::ifstream input(root / run / "zarr.json");
+    const json stored = json::parse(input);
+    input.close();
+    json changed = stored;
+    changed["attributes"]["reason_code_map"]["128"] = "unknown";
+    CHECK(WriteJson(root / run / "zarr.json", changed));
+    CHECK(refusal().find("reason_code_map") != std::string::npos);
+    changed["attributes"].erase("reason_code_map");
+    CHECK(WriteJson(root / run / "zarr.json", changed));
+    CHECK(refusal().find("reason_code_map") != std::string::npos);
+    CHECK(WriteJson(root / run / "zarr.json", stored));
+    CHECK(refusal().empty());
+  }
   CHECK(WriteFrameQa(root, run, valid, reasons, {"reason_codes"}, {1}));
   CHECK(refusal().find("QA channel valid_frame") != std::string::npos);
   CHECK(WriteFrameQa(root, run, valid, reasons, {"valid_frame"}, {1}));

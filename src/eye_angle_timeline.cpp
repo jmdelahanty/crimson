@@ -17,14 +17,13 @@ constexpr uint16_t kReasonLeftEllipseInvalid = 1 << 2;
 constexpr uint16_t kReasonRightEllipseInvalid = 1 << 3;
 constexpr uint16_t kReasonMultipleDetections = 1 << 4;
 constexpr uint16_t kReasonNoDetection = 1 << 5;
-// Informative only: the body frame came from the keypoints.
-constexpr uint16_t kReasonBodyFrameKeypointFallback = 1 << 6;
+// Bit 64 (kEyeAngleFallbackReasonBit) is informative only: the body frame came
+// from the keypoints.
 constexpr uint16_t kFailureReasons =
     kReasonDetectionFailure | kReasonHeadingInvalid |
     kReasonLeftEllipseInvalid | kReasonRightEllipseInvalid |
     kReasonMultipleDetections | kReasonNoDetection;
-constexpr uint16_t kKnownReasons =
-    kFailureReasons | kReasonBodyFrameKeypointFallback;
+static_assert(kFailureReasons == kEyeAngleBaseReasonBits);
 
 std::string lowerAscii(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(),
@@ -266,8 +265,8 @@ EyeAngleQaGate eyeAngleQaGateForField(const std::string& field_name) {
 }
 
 bool eyeAngleQaSampleValid(EyeAngleQaGate gate, bool valid_frame,
-                           uint16_t reason_codes) {
-  if ((reason_codes & ~kKnownReasons) != 0 ||
+                           uint16_t reason_codes, uint16_t known_reasons) {
+  if ((reason_codes & ~known_reasons) != 0 ||
       (!valid_frame && (reason_codes & kFailureReasons) == 0)) {
     return false;
   }
@@ -304,7 +303,7 @@ EyeAngleTimelineQaCounts maskEyeAngleTimelineFields(
       if (std::isfinite(value) &&
           !(row < qa_rows &&
             eyeAngleQaSampleValid(gate, qa.valid_frame[row] != 0,
-                                  qa.reason_codes[row]))) {
+                                  qa.reason_codes[row], qa.known_reasons))) {
         value = std::numeric_limits<double>::quiet_NaN();
         ++counts.masked_samples;
       }

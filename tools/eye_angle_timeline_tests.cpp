@@ -191,12 +191,20 @@ bool testQaGateRule() {
            Case{true, 128, false, false, false, false},  // unknown reason
        }) {
     const auto valid = [&](EyeAngleQaGate gate) {
-      return eyeAngleQaSampleValid(gate, item.valid_frame, item.reasons);
+      return eyeAngleQaSampleValid(
+          gate, item.valid_frame, item.reasons,
+          kEyeAngleBaseReasonBits | kEyeAngleFallbackReasonBit);
     };
     CHECK(valid(EyeAngleQaGate::BothEyes) == item.both);
     CHECK(valid(EyeAngleQaGate::LeftEye) == item.left);
     CHECK(valid(EyeAngleQaGate::RightEye) == item.right);
     CHECK(valid(EyeAngleQaGate::BodyFrame) == item.body);
+  }
+  // Bit 64 is outside a v5 run's map, so there it is never valid.
+  for (const auto gate : {EyeAngleQaGate::BothEyes, EyeAngleQaGate::LeftEye,
+                          EyeAngleQaGate::RightEye, EyeAngleQaGate::BodyFrame}) {
+    CHECK(!eyeAngleQaSampleValid(gate, true, 64, kEyeAngleBaseReasonBits));
+    CHECK(eyeAngleQaSampleValid(gate, true, 0, kEyeAngleBaseReasonBits));
   }
   return true;
 }
@@ -207,7 +215,10 @@ bool testQaGateRule() {
 bool testQaGateOnIntactData() {
   using namespace crimson::timeline;
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const EyeAngleTimelineFrameQa qa{{1, 1, 0, 0, 1, 1}, {0, 64, 8, 32, 0, 0}};
+  const EyeAngleTimelineFrameQa qa{
+      {1, 1, 0, 0, 1, 1},
+      {0, 64, 8, 32, 0, 0},
+      kEyeAngleBaseReasonBits | kEyeAngleFallbackReasonBit};
   const std::vector<EyeAngleTimelineFieldSeries> stored = {
       {"left_eye_angle_deg", {1, 0, 3, nan, 5, 6}},
       {"right_eye_angle_deg_smoothed", {1, 2, nan, nan, 5, 6}},

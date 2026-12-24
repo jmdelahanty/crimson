@@ -105,6 +105,28 @@ bool validCompactEyeAngleSchema(const json& attributes) {
          stringValue(*arrays, "layout") == "compact_dense_v2";
 }
 
+// The run's reason_code_map must be exactly Palette's 6-entry map (v5) or its
+// 7-entry map (v6, v7). Returns the bits that map names, or 0 to refuse.
+uint16_t knownReasonBits(const json& attributes) {
+  const json base = {{"1", "detection_failure"},   {"2", "heading_invalid"},
+                     {"4", "left_ellipse_invalid"}, {"8", "right_ellipse_invalid"},
+                     {"16", "multiple_detections"}, {"32", "no_detection"}};
+  json with_fallback = base;
+  with_fallback["64"] = "body_frame_keypoint_fallback";
+  const auto found = attributes.find("reason_code_map");
+  if (found == attributes.end()) {
+    return 0;
+  }
+  if (*found == base) {
+    return crimson::timeline::kEyeAngleBaseReasonBits;
+  }
+  if (*found == with_fallback) {
+    return crimson::timeline::kEyeAngleBaseReasonBits |
+           crimson::timeline::kEyeAngleFallbackReasonBit;
+  }
+  return 0;
+}
+
 std::string methodVersion(const json& attributes) {
   const auto found = attributes.find("method_version");
   if (found == attributes.end()) {
@@ -319,7 +341,7 @@ class TensorStoreTimelineRepository final
       std::optional<ts::TensorStore<float, 1>> frame_times,
       std::unordered_map<std::string, size_t> channels,
       ts::TensorStore<uint16_t, 2> frame_qa, size_t valid_frame_channel,
-      size_t reason_codes_channel,
+      size_t reason_codes_channel, uint16_t known_reasons,
       crimson::data::SmallSeriesPreloadPolicy preload_policy)
       : descriptor_(std::move(descriptor)),
         frame_angles_(std::move(frame_angles)),
@@ -328,6 +350,7 @@ class TensorStoreTimelineRepository final
         frame_qa_(std::move(frame_qa)),
         valid_frame_channel_(valid_frame_channel),
         reason_codes_channel_(reason_codes_channel),
+        known_reasons_(known_reasons),
         frame_column_count_(
             static_cast<size_t>(frame_angles_.domain().shape()[1])) {
     std::vector<size_t> preload_channels;
@@ -501,6 +524,7 @@ class TensorStoreTimelineRepository final
                             preloaded_qa_->valid_frame.begin() + last);
       qa.reason_codes.assign(preloaded_qa_->reason_codes.begin() + first,
                              preloaded_qa_->reason_codes.begin() + last);
+      qa.known_reasons = preloaded_qa_->known_reasons;
     } else if (!readFrameQa(request.first_frame, request.last_frame + 1, &qa)) {
       failure.status = crimson::timeline::EyeAngleTimelineStatus::ReadFailed;
       failure.error = "Failed to read the eye-angle frame QA window";
@@ -587,6 +611,7 @@ class TensorStoreTimelineRepository final
           origin + static_cast<ts::Index>(row) * read->byte_strides()[0] +
           static_cast<ts::Index>(channel) * read->byte_strides()[1]);
     };
+    output->known_reasons = known_reasons_;
     output->valid_frame.resize(row_count);
     output->reason_codes.resize(row_count);
     for (size_t row = 0; row < row_count; ++row) {
@@ -624,6 +649,7 @@ class TensorStoreTimelineRepository final
   ts::TensorStore<uint16_t, 2> frame_qa_;
   size_t valid_frame_channel_ = 0;
   size_t reason_codes_channel_ = 0;
+  uint16_t known_reasons_ = 0;
   size_t frame_column_count_ = 0;
   std::unordered_map<size_t, std::vector<float>> preloaded_channels_;
   std::optional<std::vector<float>> preloaded_times_;
@@ -790,6 +816,10 @@ OpenEyeAngleTimelineRepository(
     }
     qa_columns[index] = found->second;
   }
+  const uint16_t known_reasons = knownReasonBits(*attributes);
+  if (known_reasons == 0) {
+    return fail("Eye-angle run reason_code_map is missing or not a known map");
+  }
 
   json variant_schema;
   const auto variant = attributes->find("eye_angle_variant_schema");
@@ -879,7 +909,7 @@ OpenEyeAngleTimelineRepository(
   return std::make_unique<TensorStoreTimelineRepository>(
       std::move(descriptor), std::move(*frame_angles), std::move(frame_times),
       channels, std::move(*frame_qa), qa_columns[0], qa_columns[1],
-      preload_policy);
+      known_reasons, preload_policy);
 }
 
 }  // namespace crimson::zarr
