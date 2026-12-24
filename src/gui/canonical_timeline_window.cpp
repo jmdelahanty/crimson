@@ -39,6 +39,19 @@ ImVec4 eyeColor(timeline::EyeAngleTraceRole role) {
   return ImVec4(0.7f, 0.7f, 0.75f, 1.0f);
 }
 
+void drawEyeQaCounts(const timeline::EyeAngleTimelineQaCounts& qa) {
+  if (qa.masked_samples > 0) {
+    ImGui::TextDisabled("Eye QA: %zu finite samples hidden as not valid",
+                        qa.masked_samples);
+  }
+  if (qa.unexplained_frames > 0) {
+    ImGui::TextColored(
+        ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+        "Eye QA: %zu frames not valid without a reason (missing QA chunk?)",
+        qa.unexplained_frames);
+  }
+}
+
 std::vector<AnalysisTimelineTrace> eyeTraces(
     const timeline::EyeAngleTimelineWindow& window) {
   std::vector<AnalysisTimelineTrace> traces;
@@ -177,6 +190,9 @@ void drawCanonicalTimelineWindow(const CanonicalTimelineSnapshot& snapshot,
 
   drawProductStatus("Eye angles", snapshot.eye_angles.state,
                     snapshot.eye_angles.error);
+  if (snapshot.eye_angles.window) {
+    drawEyeQaCounts(snapshot.eye_angles.window->qa);
+  }
   if (snapshot.eye_angles.window &&
       snapshot.eye_angles.state == CanonicalTimelineProductState::Ready) {
     const auto traces = eyeTraces(*snapshot.eye_angles.window);

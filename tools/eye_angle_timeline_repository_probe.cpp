@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
             << " source_rows=" << window.source_row_count
             << " traces=" << window.traces.size()
             << " points=" << window.published_point_count
+            << " qa_masked=" << window.qa.masked_samples
+            << " qa_unexplained=" << window.qa.unexplained_frames
             << " read_ms=" << read_ms << '\n';
   for (const auto& trace : window.traces) {
     std::cout << "  role=" << roleName(trace.field.role)
