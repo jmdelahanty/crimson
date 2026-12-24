@@ -68,7 +68,7 @@ template <typename T, size_t Rank>
 bool WriteArray(const std::filesystem::path& root, const std::string& path,
                 const std::string& data_type,
                 const std::array<ts::Index, Rank>& shape,
-                const std::vector<T>& values) {
+                const std::vector<T>& values, ts::Index chunk_rows = 0) {
   size_t count = 1;
   json shape_json = json::array();
   json chunk_json = json::array();
@@ -79,6 +79,9 @@ bool WriteArray(const std::filesystem::path& root, const std::string& path,
   }
   if (count != values.size()) {
     return false;
+  }
+  if (chunk_rows > 0) {
+    chunk_json[0] = chunk_rows;
   }
   json bytes = {{"name", "bytes"}};
   if (sizeof(T) > 1) {
@@ -117,6 +120,37 @@ std::vector<uint8_t> Names(const std::vector<std::string>& names) {
     std::copy_n(names[row].begin(), count, bytes.begin() + row * 64);
   }
   return bytes;
+}
+
+// Channel order differs from Palette's on purpose: columns are found by name.
+// As in Palette, valid_left is listed but holds only padding on the frame axis.
+bool WriteFrameQa(const std::filesystem::path& root, const std::string& run,
+                  const std::vector<uint16_t>& valid_frame,
+                  const std::vector<uint16_t>& reason_codes,
+                  const std::vector<std::string>& names = {"reason_codes",
+                                                           "valid_left",
+                                                           "valid_frame"},
+                  const std::vector<uint8_t>& available = {1, 0, 1}) {
+  std::filesystem::remove_all(root / run / "frame_qa");
+  std::filesystem::remove_all(root / run / "qa_channel_index");
+  const auto columns = static_cast<ts::Index>(names.size());
+  const auto frames = static_cast<ts::Index>(valid_frame.size());
+  std::vector<uint16_t> values(valid_frame.size() * names.size(), 0);
+  for (size_t frame = 0; frame < valid_frame.size(); ++frame) {
+    for (size_t column = 0; column < names.size(); ++column) {
+      if (names[column] == "valid_frame") {
+        values[frame * names.size() + column] = valid_frame[frame];
+      } else if (names[column] == "reason_codes") {
+        values[frame * names.size() + column] = reason_codes[frame];
+      }
+    }
+  }
+  return WriteArray<uint8_t, 2>(root, run + "/qa_channel_index/name", "uint8",
+                                {columns, 64}, Names(names)) &&
+         WriteArray<uint8_t, 1>(root, run + "/qa_channel_index/frame_available",
+                                "uint8", {columns}, available) &&
+         WriteArray<uint16_t, 2>(root, run + "/frame_qa", "uint16",
+                                 {frames, columns}, values, 4);
 }
 
 json VariantSchema() {
@@ -196,7 +230,9 @@ bool WriteFixture(const std::filesystem::path& root,
     frame_values[frame * columns + 4] = -30.0f - frame * 4.0f;
   }
   CHECK((WriteArray<float, 2>(root, run + "/frame_angles", "float32",
-                              {frames, columns}, frame_values)));
+                              {frames, columns}, frame_values, 4)));
+  CHECK(WriteFrameQa(root, run, std::vector<uint16_t>(frames, 1),
+                     std::vector<uint16_t>(frames, 0)));
   CHECK((WriteArray<float, 2>(root, run + "/roi_angles", "float32",
                               {6, columns},
                               std::vector<float>(6 * columns, 0.0f))));
@@ -307,6 +343,8 @@ bool TestRepository(const std::filesystem::path& root) {
   CHECK(window.source_row_count == 8);
   CHECK(window.traces.size() == 3);
   CHECK(window.traces[0].values.front() == 12.0);
+  CHECK(window.qa.masked_samples == 0);
+  CHECK(window.qa.unexplained_frames == 0);
   CHECK(std::fabs(window.traces[0].times_seconds.front() - 0.025) < 1e-6);
   for (const auto& trace : window.traces) {
     CHECK(trace.values.size() <= 5);
@@ -337,6 +375,81 @@ bool TestRepository(const std::filesystem::path& root) {
   const auto mixed_resolve_metrics = preloaded->metrics();
   CHECK(mixed_resolve_metrics.preloaded_window_resolves == 1);
   CHECK(mixed_resolve_metrics.paged_window_resolves == 1);
+  return true;
+}
+
+bool TestQaGate(const std::filesystem::path& root) {
+  using namespace crimson::timeline;
+  const std::string run = "analysis/eye_angle_runs/timeline_fixture";
+  std::vector<uint16_t> valid_frame(12, 1);
+  std::vector<uint16_t> reason_codes(12, 0);
+  // Frame 2: right ellipse invalid, so only the left eye is valid.
+  valid_frame[2] = 0;
+  reason_codes[2] = 8;
+  // Frame 3: no detection, although finite nonzero angles are stored.
+  valid_frame[3] = 0;
+  reason_codes[3] = 32;
+  CHECK(WriteFrameQa(root, run, valid_frame, reason_codes));
+  // Frames 4-7: the angle and QA chunks are absent and read as 0.
+  CHECK(std::filesystem::remove(root / run / "frame_angles/c/1/0"));
+  CHECK(std::filesystem::remove(root / run / "frame_qa/c/1/0"));
+
+  std::string error;
+  auto archive = crimson::zarr::ArchiveContext::Open(root, &error);
+  CHECK(archive != nullptr);
+  for (const uint64_t preload_bytes : {uint64_t{0}, uint64_t{1024 * 1024}}) {
+    auto repository = crimson::zarr::OpenEyeAngleTimelineRepository(
+        archive, {}, &error, {preload_bytes});
+    CHECK(repository != nullptr);
+    CHECK(repository->metrics().frame_series_preloaded == (preload_bytes > 0));
+    const EyeAngleTimelineRequest request{"eye_frame", 0, 11, 5, 12, 100.0};
+    const auto window = repository->resolveWindow(request);
+    CHECK(window.ready());
+    CHECK(window.traces.size() == 3);
+    CHECK((window.traces[0].frames ==
+           std::vector<int64_t>{0, 1, 2, 8, 9, 10, 11}));
+    CHECK((window.traces[0].values ==
+           std::vector<double>{10, 11, 12, 18, 19, 20, 21}));
+    CHECK((window.traces[1].frames == std::vector<int64_t>{0, 1, 8, 9, 10, 11}));
+    CHECK((window.traces[1].values ==
+           std::vector<double>{-10, -11, -18, -19, -20, -21}));
+    CHECK((window.traces[2].frames == window.traces[1].frames));
+    // Frame 2: right and vergence. Frames 3-7: all three fields.
+    CHECK(window.qa.masked_samples == 2 + 5 * 3);
+    CHECK(window.qa.unexplained_frames == 4);
+
+    // A window wholly inside the absent chunk plots nothing.
+    const auto absent = repository->resolveWindow(
+        EyeAngleTimelineRequest{"eye_frame", 4, 7, 5, 12, 100.0});
+    CHECK(absent.status == EyeAngleTimelineStatus::Missing);
+    CHECK(absent.traces.empty());
+    CHECK(absent.qa.unexplained_frames == 4);
+  }
+  return true;
+}
+
+bool TestMissingQaChannels(const std::filesystem::path& root) {
+  const std::string run = "analysis/eye_angle_runs/timeline_fixture";
+  const std::vector<uint16_t> valid(12, 1);
+  const std::vector<uint16_t> reasons(12, 0);
+  const auto refusal = [&]() {
+    std::string error;
+    auto archive = crimson::zarr::ArchiveContext::Open(root, &error);
+    auto repository =
+        crimson::zarr::OpenEyeAngleTimelineRepository(archive, {}, &error);
+    return repository ? std::string{} : error;
+  };
+  CHECK(refusal().empty());
+  CHECK(WriteFrameQa(root, run, valid, reasons, {"reason_codes"}, {1}));
+  CHECK(refusal().find("QA channel valid_frame") != std::string::npos);
+  CHECK(WriteFrameQa(root, run, valid, reasons, {"valid_frame"}, {1}));
+  CHECK(refusal().find("QA channel reason_codes") != std::string::npos);
+  // Listed, but declared unavailable on the frame axis.
+  CHECK(WriteFrameQa(root, run, valid, reasons, {"reason_codes", "valid_frame"},
+                     {1, 0}));
+  CHECK(refusal().find("QA channel valid_frame") != std::string::npos);
+  std::filesystem::remove_all(root / run / "frame_qa");
+  CHECK(refusal().find("frame QA is unavailable") != std::string::npos);
   return true;
 }
 
@@ -376,13 +489,19 @@ bool TestV7Contract(const std::filesystem::path& valid_root,
 int main() {
   TemporaryDirectory valid;
   TemporaryDirectory invalid;
+  TemporaryDirectory gated;
+  TemporaryDirectory missing_qa;
   TemporaryDirectory v7_valid;
   TemporaryDirectory v7_invalid;
   if (valid.path().empty() || invalid.path().empty() ||
+      gated.path().empty() || missing_qa.path().empty() ||
       v7_valid.path().empty() || v7_invalid.path().empty() ||
       !WriteFixture(valid.path()) ||
       !WriteFixture(invalid.path(), true) || !TestRepository(valid.path()) ||
       !TestInvalidChannelShape(invalid.path()) ||
+      !WriteFixture(gated.path()) || !TestQaGate(gated.path()) ||
+      !WriteFixture(missing_qa.path()) ||
+      !TestMissingQaChannels(missing_qa.path()) ||
       !WriteV7Fixture(v7_valid.path()) ||
       !WriteV7Fixture(v7_invalid.path(), true) ||
       !TestV7Contract(v7_valid.path(), v7_invalid.path())) {

@@ -318,11 +318,16 @@ class TensorStoreTimelineRepository final
       ts::TensorStore<float, 2> frame_angles,
       std::optional<ts::TensorStore<float, 1>> frame_times,
       std::unordered_map<std::string, size_t> channels,
+      ts::TensorStore<uint16_t, 2> frame_qa, size_t valid_frame_channel,
+      size_t reason_codes_channel,
       crimson::data::SmallSeriesPreloadPolicy preload_policy)
       : descriptor_(std::move(descriptor)),
         frame_angles_(std::move(frame_angles)),
         frame_times_(std::move(frame_times)),
         channels_(std::move(channels)),
+        frame_qa_(std::move(frame_qa)),
+        valid_frame_channel_(valid_frame_channel),
+        reason_codes_channel_(reason_codes_channel),
         frame_column_count_(
             static_cast<size_t>(frame_angles_.domain().shape()[1])) {
     std::vector<size_t> preload_channels;
@@ -341,7 +346,8 @@ class TensorStoreTimelineRepository final
     }
     metrics_.preload_candidate_bytes =
         static_cast<uint64_t>(descriptor_.frame_count) *
-        preload_channels.size() * sizeof(float);
+        (preload_channels.size() * sizeof(float) + sizeof(uint8_t) +
+         sizeof(uint16_t));
     if (frame_times_) {
       metrics_.preload_candidate_bytes +=
           static_cast<uint64_t>(descriptor_.frame_count) * sizeof(float);
@@ -351,7 +357,10 @@ class TensorStoreTimelineRepository final
       const auto started = std::chrono::steady_clock::now();
       std::unordered_map<size_t, std::vector<float>> angles;
       std::optional<std::vector<float>> times;
-      bool ready = readSelectedChannels(preload_channels, &angles);
+      crimson::timeline::EyeAngleTimelineFrameQa qa;
+      bool ready = readSelectedChannels(preload_channels, &angles) &&
+                   readFrameQa(0, static_cast<ts::Index>(
+                                      descriptor_.frame_count), &qa);
       if (ready && frame_times_) {
         std::vector<float> retained_times;
         ready = readAllTimes(&retained_times);
@@ -365,12 +374,16 @@ class TensorStoreTimelineRepository final
       if (ready) {
         preloaded_channels_ = std::move(angles);
         preloaded_times_ = std::move(times);
+        preloaded_qa_ = std::move(qa);
         preloaded_representation_ = descriptor_.default_representation;
         metrics_.frame_series_preloaded = true;
         for (const auto& channel : preloaded_channels_) {
           metrics_.preloaded_retained_bytes +=
               static_cast<uint64_t>(channel.second.capacity()) * sizeof(float);
         }
+        metrics_.preloaded_retained_bytes +=
+            preloaded_qa_->valid_frame.capacity() * sizeof(uint8_t) +
+            preloaded_qa_->reason_codes.capacity() * sizeof(uint16_t);
         if (preloaded_times_) {
           metrics_.preloaded_retained_bytes +=
               static_cast<uint64_t>(preloaded_times_->capacity()) *
@@ -480,6 +493,22 @@ class TensorStoreTimelineRepository final
       }
     }
 
+    crimson::timeline::EyeAngleTimelineFrameQa qa;
+    if (preloaded_qa_) {
+      const auto first = static_cast<std::ptrdiff_t>(request.first_frame);
+      const auto last = static_cast<std::ptrdiff_t>(request.last_frame + 1);
+      qa.valid_frame.assign(preloaded_qa_->valid_frame.begin() + first,
+                            preloaded_qa_->valid_frame.begin() + last);
+      qa.reason_codes.assign(preloaded_qa_->reason_codes.begin() + first,
+                             preloaded_qa_->reason_codes.begin() + last);
+    } else if (!readFrameQa(request.first_frame, request.last_frame + 1, &qa)) {
+      failure.status = crimson::timeline::EyeAngleTimelineStatus::ReadFailed;
+      failure.error = "Failed to read the eye-angle frame QA window";
+      return failure;
+    }
+    const auto qa_counts =
+        crimson::timeline::maskEyeAngleTimelineFields(qa, &fields);
+
     std::vector<double> times;
     if (preloaded_times_) {
       const auto first = preloaded_times_->begin() +
@@ -507,8 +536,10 @@ class TensorStoreTimelineRepository final
             static_cast<ts::Index>(row) * time_read->byte_strides()[0]));
       }
     }
-    return crimson::timeline::buildEyeAngleTimelineWindow(
+    auto window = crimson::timeline::buildEyeAngleTimelineWindow(
         descriptor_, request, request.first_frame, times, fields);
+    window.qa = qa_counts;
+    return window;
   }
 
  private:
@@ -541,6 +572,30 @@ class TensorStoreTimelineRepository final
     return true;
   }
 
+  bool readFrameQa(ts::Index first, ts::Index stop,
+                   crimson::timeline::EyeAngleTimelineFrameQa* output) const {
+    const auto read = ts::Read(sliceRows(frame_qa_, first, stop)).result();
+    if (!read.ok() || read->rank() != 2 || read->shape()[0] != stop - first ||
+        read->byte_strides().size() != 2) {
+      return false;
+    }
+    const size_t row_count = static_cast<size_t>(stop - first);
+    const auto* origin = reinterpret_cast<const uint8_t*>(
+        read->byte_strided_origin_pointer().get());
+    const auto value = [&](size_t row, size_t channel) {
+      return *reinterpret_cast<const uint16_t*>(
+          origin + static_cast<ts::Index>(row) * read->byte_strides()[0] +
+          static_cast<ts::Index>(channel) * read->byte_strides()[1]);
+    };
+    output->valid_frame.resize(row_count);
+    output->reason_codes.resize(row_count);
+    for (size_t row = 0; row < row_count; ++row) {
+      output->valid_frame[row] = value(row, valid_frame_channel_) != 0 ? 1 : 0;
+      output->reason_codes[row] = value(row, reason_codes_channel_);
+    }
+    return true;
+  }
+
   bool readAllTimes(std::vector<float>* output) const {
     if (!frame_times_) {
       output->clear();
@@ -566,9 +621,13 @@ class TensorStoreTimelineRepository final
   ts::TensorStore<float, 2> frame_angles_;
   std::optional<ts::TensorStore<float, 1>> frame_times_;
   std::unordered_map<std::string, size_t> channels_;
+  ts::TensorStore<uint16_t, 2> frame_qa_;
+  size_t valid_frame_channel_ = 0;
+  size_t reason_codes_channel_ = 0;
   size_t frame_column_count_ = 0;
   std::unordered_map<size_t, std::vector<float>> preloaded_channels_;
   std::optional<std::vector<float>> preloaded_times_;
+  std::optional<crimson::timeline::EyeAngleTimelineFrameQa> preloaded_qa_;
   std::string preloaded_representation_;
   mutable std::mutex metrics_mutex_;
   mutable crimson::timeline::EyeAngleTimelineRepositoryMetrics metrics_;
@@ -709,6 +768,29 @@ OpenEyeAngleTimelineRepository(
     }
   }
 
+  // Every plotted value is gated on QA, so no traces are shown without it.
+  auto frame_qa = openArray<uint16_t, 2>(impl, base + "/frame_qa");
+  if (!frame_qa ||
+      frame_qa->domain().shape()[0] != static_cast<ts::Index>(frame_count)) {
+    return fail("Eye-angle frame QA is unavailable or disagrees with the frames");
+  }
+  const auto qa_channels =
+      availableFrameChannels(impl, base + "/qa_channel_index");
+  std::array<size_t, 2> qa_columns{};
+  constexpr std::array<const char*, 2> qa_names = {"valid_frame",
+                                                   "reason_codes"};
+  for (size_t index = 0; index < qa_names.size(); ++index) {
+    const auto found = qa_channels.find(qa_names[index]);
+    if (found == qa_channels.end() ||
+        found->second >=
+            static_cast<size_t>(frame_qa->domain().shape()[1])) {
+      return fail(
+          std::string("Eye-angle timeline requires the frame QA channel ") +
+          qa_names[index]);
+    }
+    qa_columns[index] = found->second;
+  }
+
   json variant_schema;
   const auto variant = attributes->find("eye_angle_variant_schema");
   if (variant != attributes->end() && variant->is_object()) {
@@ -796,7 +878,8 @@ OpenEyeAngleTimelineRepository(
   }
   return std::make_unique<TensorStoreTimelineRepository>(
       std::move(descriptor), std::move(*frame_angles), std::move(frame_times),
-      channels, preload_policy);
+      channels, std::move(*frame_qa), qa_columns[0], qa_columns[1],
+      preload_policy);
 }
 
 }  // namespace crimson::zarr

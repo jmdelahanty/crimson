@@ -140,6 +140,11 @@ bool WriteFixture(const std::filesystem::path& root,
       "analysis/eye_angle_runs/eye_fixture/angle_channel_index/"
       "frame_available",
       "uint8", {1}, {1})));
+  auto qa_names = FixedName("reason_codes", 16);
+  const auto valid_frame_name = FixedName("valid_frame", 16);
+  qa_names.insert(qa_names.end(), valid_frame_name.begin(),
+                  valid_frame_name.end());
+  std::vector<uint16_t> eye_qa(32);
   std::vector<float> eye_values(16);
   std::vector<float> times(16);
   std::vector<int64_t> frames(16);
@@ -148,12 +153,23 @@ bool WriteFixture(const std::filesystem::path& root,
     eye_values[index] = static_cast<float>(index);
     times[index] = static_cast<float>(index) / 30.0f;
     frames[index] = static_cast<int64_t>(index);
+    eye_qa[index * 2 + 1] = 1;
     sample_keys[index * 2] = 0;
     sample_keys[index * 2 + 1] = static_cast<int64_t>(index);
   }
   CHECK((WriteArray<float, 2>(
       root, "analysis/eye_angle_runs/eye_fixture/frame_angles", "float32",
       {16, 1}, eye_values)));
+  CHECK((WriteArray<uint8_t, 2>(
+      root, "analysis/eye_angle_runs/eye_fixture/qa_channel_index/name",
+      "uint8", {2, 16}, qa_names)));
+  CHECK((WriteArray<uint8_t, 1>(
+      root,
+      "analysis/eye_angle_runs/eye_fixture/qa_channel_index/frame_available",
+      "uint8", {2}, {1, 1})));
+  CHECK((WriteArray<uint16_t, 2>(
+      root, "analysis/eye_angle_runs/eye_fixture/frame_qa", "uint16", {16, 2},
+      eye_qa)));
   CHECK((WriteArray<float, 2>(
       root, "analysis/eye_angle_runs/eye_fixture/roi_angles", "float32",
       {1, 1}, {0.0f})));
