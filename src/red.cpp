@@ -6310,6 +6310,10 @@ int main(int argc, char **argv) {
               << " eye_traces="
               << timeline_snapshot.eye_angles.window->traces.size()
               << " eye_finite=" << eye_finite
+              << " eye_qa_masked="
+              << timeline_snapshot.eye_angles.window->qa.masked_samples
+              << " eye_qa_unexplained="
+              << timeline_snapshot.eye_angles.window->qa.unexplained_frames
               << " motion_source=" << timeline_snapshot.motion.source_identity
               << " motion_traces="
               << timeline_snapshot.motion.window->traces.size()
