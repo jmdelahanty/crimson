@@ -37,6 +37,12 @@ bool ZarrDetectionLoader::writeManualRefinedDetections(
         error_message = "No loaded Zarr archive to write into.";
         return false;
     }
+    if (data_.has_clipped_collection) {
+        error_message =
+            "Manual writes are disabled for Palette clipped finalized collections; "
+            "clip-local write routing is not implemented yet.";
+        return false;
+    }
     if (frame_counts.empty()) {
         error_message = "frame_counts is empty.";
         return false;
@@ -625,4 +631,3 @@ bool ZarrDetectionLoader::writeManualRefinedDetections(
 
     return true;
 }
-

@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <nlohmann/json.hpp>
 #include "h5_loader.h"  // For LoggedBoundingBox structure compatibility
+#include "palette_clipped_resolver.h"
 
 namespace ts = tensorstore;
 using json = nlohmann::json;
@@ -41,6 +42,7 @@ struct InterpolationRunData {
 
     bool uses_palette_layout = false;
     bool has_flat_detections = false;
+    bool boxes_are_pixel_xyxy = false;
 
     // Flattened detection data (refined/interpolated detections)
     std::vector<int32_t> frame_indices;
@@ -124,6 +126,8 @@ struct ZarrDetectionData {
     bool has_scores = false;
     bool has_class_ids = false;
     bool coordinates_normalized = false;  // true if coords are 0-1, false if pixel values
+    bool boxes_are_pixel_xyxy = false;
+    bool has_clipped_collection = false;
 
     // Palette layout flat buffers
     std::vector<int32_t> frame_indices;                 // length = total detections
@@ -183,6 +187,9 @@ struct ZarrDetectionData {
     size_t eye_mask_height = 0;
     size_t eye_mask_width = 0;
     size_t eye_mask_chunk_rows = 0;
+    bool eye_masks_from_unified_subject_masks = false;
+    std::array<size_t, 2> eye_mask_source_channels = {0, 1};
+    std::array<uint8_t, 2> eye_mask_source_channel_available = {1, 1};
     std::vector<std::array<std::array<float, 4>, 2>> eye_mask_feret_axes_major;
     std::vector<std::array<std::array<float, 4>, 2>> eye_mask_feret_axes_minor;
    bool eye_masks_have_feret_axes = false;
@@ -383,6 +390,13 @@ public:
     int getImageHeight() const { return data_.image_height; }
     const std::string& getSourceVideoPath() const { return data_.video_path; }
     const std::string& getArchivePath() const { return root_path_; }
+    bool hasClippedCollection() const { return data_.has_clipped_collection; }
+    const PaletteClippedResolver& getClippedResolver() const { return clipped_resolver_; }
+    const PaletteClippedResolver::FrameRunRow* resolveClippedFrame(
+        int64_t parent_frame_index,
+        const std::string& camera_serial = std::string()) const {
+        return clipped_resolver_.rowForParentFrame(parent_frame_index, camera_serial);
+    }
     const std::string& getDetectRunName() const { return data_.detect_run_name; }
     const std::string& getDetectRunMethod() const { return data_.detect_run_method; }
     const std::string& getDetectRunCreatedAt() const { return data_.detect_run_created_at; }
@@ -406,6 +420,7 @@ public:
     const std::string& getKeypointReviewNotes() const { return data_.kp_review_notes; }
     bool hasEyeMasks() const { return data_.has_eye_masks; }
     const std::string& getEyeMaskRunName() const { return data_.eye_masks_run_name; }
+    bool eyeMasksFromUnifiedSubjectMasks() const { return data_.eye_masks_from_unified_subject_masks; }
     bool hasEyeAngleData() const { return data_.has_eye_angles; }
     const std::string& getEyeAngleRunName() const { return data_.eye_angle_run_name; }
     bool hasEyeVergenceFrame() const { return data_.has_eye_vergence_frame; }
@@ -718,6 +733,7 @@ public:
     
 private:
     ZarrDetectionData data_;
+    PaletteClippedResolver clipped_resolver_;
     ts::Context context_;
     std::string root_path_;
     DetectionDataset active_dataset_ = DetectionDataset::RawDetect;
@@ -732,6 +748,7 @@ private:
     
     // Palette layout loaders
     bool loadDetectionRuns(const ts::kvstore::KvStore& store);
+    bool loadClippedRefinedCollectionAsPrimary(const ts::kvstore::KvStore& store);
     bool loadDetectionRunFromGroup(const ts::kvstore::KvStore& store,
                                    const std::string& group_path);
     bool loadFlattenedRun(const ts::kvstore::KvStore& store,

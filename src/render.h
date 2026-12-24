@@ -25,7 +25,7 @@ struct CameraResources {
     PBO_CUDA playback_staging_pbo = {};
     std::vector<PBO_CUDA> display_buffer_pbos;
     PictureBuffer *display_buffer = nullptr;
-    SeekInfo seek_context = {false, false, 0, false, 0, 0};
+    SeekInfo seek_context = {false, false, 0, false, 0, 0, nullptr};
     int last_uploaded_frame = -1;
     bool texture_has_valid_frame = false;
     int applied_preview_sampling_mode = -1;
@@ -122,6 +122,7 @@ static void render_allocate_scene_memory(render_scene *scene, u32 size_of_buffer
         scene->cameras[j].seek_context.seek_accurate = false;
         scene->cameras[j].seek_context.seek_id = 0;
         scene->cameras[j].seek_context.settled_seek_id = 0;
+        scene->cameras[j].seek_context.frame_number_map.reset();
         scene->cameras[j].last_uploaded_frame = -1;
         scene->cameras[j].texture_has_valid_frame = false;
         scene->cameras[j].applied_preview_sampling_mode = -1;
@@ -235,6 +236,63 @@ static void render_allocate_scene_memory(render_scene *scene, u32 size_of_buffer
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
+}
+
+static void render_destroy_pbo_cuda(PBO_CUDA* pbo_cuda)
+{
+    if (!pbo_cuda) {
+        return;
+    }
+    if (pbo_cuda->cuda_resource) {
+        unmap_cuda_resource(&pbo_cuda->cuda_resource);
+        cudaGraphicsUnregisterResource(pbo_cuda->cuda_resource);
+    }
+    if (pbo_cuda->pbo != 0) {
+        glDeleteBuffers(1, &pbo_cuda->pbo);
+    }
+    *pbo_cuda = {};
+}
+
+static void render_release_scene_memory(render_scene *scene)
+{
+    if (!scene) {
+        return;
+    }
+    for (auto& camera : scene->cameras) {
+        if (camera.display_buffer) {
+            for (u32 i = 0; i < scene->size_of_buffer; ++i) {
+                if (camera.display_buffer[i].frame) {
+                    if (scene->use_cpu_buffer) {
+                        free(camera.display_buffer[i].frame);
+                    } else {
+                        cudaFree(camera.display_buffer[i].frame);
+                    }
+                    camera.display_buffer[i].frame = nullptr;
+                }
+            }
+            free(camera.display_buffer);
+            camera.display_buffer = nullptr;
+        }
+        render_destroy_pbo_cuda(&camera.pbo_cuda);
+        render_destroy_pbo_cuda(&camera.playback_staging_pbo);
+        for (auto& pbo_cuda : camera.display_buffer_pbos) {
+            render_destroy_pbo_cuda(&pbo_cuda);
+        }
+        camera.display_buffer_pbos.clear();
+        if (camera.image_texture != 0) {
+            glDeleteTextures(1, &camera.image_texture);
+            camera.image_texture = 0;
+        }
+        if (camera.playback_staging_texture != 0) {
+            glDeleteTextures(1, &camera.playback_staging_texture);
+            camera.playback_staging_texture = 0;
+        }
+        camera.playback_preview_rgba_cpu.clear();
+        camera.seek_context.frame_number_map.reset();
+    }
+    scene->cameras.clear();
+    scene->num_cams = 0;
+    scene->size_of_buffer = 0;
 }
 
 static void render_resize_camera_texture(CameraResources* camera,

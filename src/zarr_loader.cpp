@@ -1,7 +1,32 @@
 #include "zarr_loader_internal.h"
 #include <iostream>
+#include <numeric>
 
 using json = nlohmann::json;
+
+namespace {
+
+const char* sourceKindLabel(int32_t code) {
+    switch (code) {
+        case 0:
+            return "none";
+        case 1:
+            return "raw_detect";
+        case 2:
+            return "interpolated";
+        case 3:
+            return "manual";
+        default:
+            return "unknown";
+    }
+}
+
+bool finiteBox(const std::array<float, 4>& box) {
+    return std::isfinite(box[0]) && std::isfinite(box[1]) &&
+           std::isfinite(box[2]) && std::isfinite(box[3]);
+}
+
+} // namespace
 
 ZarrDetectionLoader::ZarrDetectionLoader() {
     // Initialize TensorStore context with default settings
@@ -17,6 +42,7 @@ bool ZarrDetectionLoader::loadZarrFile(const std::string& filepath,
     try {
         // Clear any previous data
         data_ = ZarrDetectionData();
+        clipped_resolver_.clear();
         active_dataset_ = DetectionDataset::RawDetect;
         
         std::cout << "Opening Zarr store: " << filepath << std::endl;
@@ -141,6 +167,27 @@ bool ZarrDetectionLoader::loadZarrFile(const std::string& filepath,
         // Populate metadata; continue even if it fails (broken archives may lack it)
         if (!loadMetadata(store)) {
             std::cout << "  Warning: Could not read raw_video metadata" << std::endl;
+        }
+
+        std::string clipped_error;
+        if (clipped_resolver_.load(root_path_, std::string(), clipped_error)) {
+            data_.has_clipped_collection = true;
+            if (clipped_resolver_.totalParentFrames() > data_.total_frames) {
+                data_.total_frames = clipped_resolver_.totalParentFrames();
+            }
+            std::cout << "  Loaded clipped collection '"
+                      << clipped_resolver_.collectionId() << "' ("
+                      << clipped_resolver_.selectedRunCount()
+                      << " selected runs, "
+                      << clipped_resolver_.mappedFrameCount()
+                      << " mapped frames)" << std::endl;
+            if (!loadClippedRefinedCollectionAsPrimary(store)) {
+                std::cout << "  Clipped refined instances were not loaded; "
+                          << "opening clipped collection metadata only" << std::endl;
+            }
+        } else if (!clipped_error.empty()) {
+            std::cout << "  Clipped collection resolver unavailable: "
+                      << clipped_error << std::endl;
         }
         
         // Validate we have essential data
@@ -927,6 +974,222 @@ bool ZarrDetectionLoader::loadDetectionRuns(const ts::kvstore::KvStore& store) {
         return true;
     }
     return false;
+}
+
+bool ZarrDetectionLoader::loadClippedRefinedCollectionAsPrimary(
+    const ts::kvstore::KvStore& store) {
+    if (!clipped_resolver_.loaded() || clipped_resolver_.selectedRunCount() == 0) {
+        return false;
+    }
+
+    const size_t total_parent_frames = clipped_resolver_.totalParentFrames();
+    if (total_parent_frames == 0) {
+        return false;
+    }
+
+    InterpolationRunData stage;
+    stage.run_name = clipped_resolver_.collectionId();
+    stage.stage_label = "clipped_instances";
+    stage.method = "finalized_clipped_refined_detect_collection";
+    stage.uses_palette_layout = true;
+    stage.has_flat_detections = true;
+    stage.boxes_are_pixel_xyxy = true;
+
+    std::vector<int32_t> parent_counts(total_parent_frames, 0);
+    std::vector<int32_t> parent_frame_indices;
+    std::vector<std::array<float, 4>> boxes;
+    std::vector<float> scores;
+    std::vector<int32_t> class_ids;
+    std::vector<uint8_t> detection_source;
+    std::vector<std::string> detection_reason;
+
+    bool any_scores = false;
+    bool any_class_ids = false;
+    bool aggregate_boxes_are_pixel_xyxy = true;
+
+    const auto& selected_runs = clipped_resolver_.selectedRuns();
+    for (size_t run_index = 0; run_index < selected_runs.size(); ++run_index) {
+        const auto& selected = selected_runs[run_index];
+        const std::string instances_base = selected.refined_group_path + "/instances/";
+
+        std::vector<int32_t> clip_frame_indices;
+        if (!readInt32Array(store, instances_base + "frame_indices",
+                            clip_frame_indices)) {
+            std::cout << "  Clipped refined instances missing frame_indices: "
+                      << instances_base << std::endl;
+            continue;
+        }
+
+        std::vector<std::array<float, 4>> run_boxes;
+        bool run_boxes_are_pixel_xyxy = false;
+        if (readFloatMatrix(store, instances_base + "bbox_img_xyxy", run_boxes)) {
+            run_boxes_are_pixel_xyxy = true;
+        } else if (readFloatMatrix(store, instances_base + "bbox_norm_coords",
+                                   run_boxes)) {
+            run_boxes_are_pixel_xyxy = false;
+        } else {
+            std::cout << "  Clipped refined instances missing bbox arrays: "
+                      << instances_base << std::endl;
+            continue;
+        }
+
+        if (run_boxes.size() != clip_frame_indices.size()) {
+            std::cout << "  Clipped refined instances length mismatch: "
+                      << instances_base << std::endl;
+            continue;
+        }
+
+        if (!run_boxes_are_pixel_xyxy && aggregate_boxes_are_pixel_xyxy &&
+            data_.image_width > 0 && data_.image_height > 0) {
+            for (auto& box : run_boxes) {
+                box = normalizedBoxToPixels(box, data_.image_width, data_.image_height);
+            }
+            run_boxes_are_pixel_xyxy = true;
+        }
+
+        if (parent_frame_indices.empty()) {
+            aggregate_boxes_are_pixel_xyxy = run_boxes_are_pixel_xyxy;
+            stage.boxes_are_pixel_xyxy = run_boxes_are_pixel_xyxy;
+        } else if (run_boxes_are_pixel_xyxy != aggregate_boxes_are_pixel_xyxy) {
+            std::cout << "  Clipped refined instances mix pixel and normalized "
+                      << "bbox geometry; skipping run "
+                      << selected.refined_group_path << std::endl;
+            continue;
+        }
+
+        std::vector<float> run_scores;
+        const bool run_has_scores =
+            (readFloatArray(store, instances_base + "confidence_scores", run_scores) ||
+             readFloatArray(store, instances_base + "scores", run_scores)) &&
+            run_scores.size() == run_boxes.size();
+        any_scores = any_scores || run_has_scores;
+
+        std::vector<int32_t> run_class_ids;
+        const bool run_has_class_ids =
+            readInt32Array(store, instances_base + "class_ids", run_class_ids) &&
+            run_class_ids.size() == run_boxes.size();
+        any_class_ids = any_class_ids || run_has_class_ids;
+
+        std::vector<int32_t> run_source_kind_codes;
+        const bool run_has_source_kind_codes =
+            readInt32Array(store, instances_base + "source_kind_codes",
+                           run_source_kind_codes) &&
+            run_source_kind_codes.size() == run_boxes.size();
+
+        for (size_t row = 0; row < run_boxes.size(); ++row) {
+            const int32_t clip_frame = clip_frame_indices[row];
+            if (clip_frame < 0 ||
+                static_cast<size_t>(clip_frame) >=
+                    selected.parent_frame_by_clip_local.size()) {
+                continue;
+            }
+            const int64_t parent_frame =
+                selected.parent_frame_by_clip_local[static_cast<size_t>(clip_frame)];
+            if (parent_frame < 0 ||
+                static_cast<size_t>(parent_frame) >= total_parent_frames) {
+                continue;
+            }
+            if (!finiteBox(run_boxes[row])) {
+                continue;
+            }
+
+            parent_frame_indices.push_back(static_cast<int32_t>(parent_frame));
+            boxes.push_back(run_boxes[row]);
+            scores.push_back(run_has_scores ? run_scores[row] : 1.0f);
+            class_ids.push_back(run_has_class_ids ? run_class_ids[row] : 0);
+
+            int32_t source_kind = 1;
+            if (run_has_source_kind_codes) {
+                source_kind = run_source_kind_codes[row];
+            }
+            detection_source.push_back(source_kind == 2 ? 1 : 0);
+            detection_reason.emplace_back(sourceKindLabel(source_kind));
+            parent_counts[static_cast<size_t>(parent_frame)]++;
+        }
+    }
+
+    if (parent_frame_indices.empty()) {
+        return false;
+    }
+
+    std::vector<size_t> order(parent_frame_indices.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (parent_frame_indices[a] != parent_frame_indices[b]) {
+            return parent_frame_indices[a] < parent_frame_indices[b];
+        }
+        return a < b;
+    });
+
+    auto reorder_int32 = [&](std::vector<int32_t>& values) {
+        std::vector<int32_t> sorted(values.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sorted[i] = values[order[i]];
+        }
+        values = std::move(sorted);
+    };
+    auto reorder_float = [&](std::vector<float>& values) {
+        std::vector<float> sorted(values.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sorted[i] = values[order[i]];
+        }
+        values = std::move(sorted);
+    };
+    auto reorder_u8 = [&](std::vector<uint8_t>& values) {
+        std::vector<uint8_t> sorted(values.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sorted[i] = values[order[i]];
+        }
+        values = std::move(sorted);
+    };
+    auto reorder_string = [&](std::vector<std::string>& values) {
+        std::vector<std::string> sorted(values.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sorted[i] = std::move(values[order[i]]);
+        }
+        values = std::move(sorted);
+    };
+
+    std::vector<std::array<float, 4>> sorted_boxes(boxes.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        sorted_boxes[i] = boxes[order[i]];
+    }
+    boxes = std::move(sorted_boxes);
+    reorder_int32(parent_frame_indices);
+    reorder_float(scores);
+    reorder_int32(class_ids);
+    reorder_u8(detection_source);
+    reorder_string(detection_reason);
+
+    stage.frame_offsets.assign(total_parent_frames + 1, 0);
+    size_t running = 0;
+    for (size_t frame = 0; frame < total_parent_frames; ++frame) {
+        running += static_cast<size_t>(std::max(parent_counts[frame], 0));
+        stage.frame_offsets[frame + 1] = running;
+    }
+
+    stage.frame_indices = std::move(parent_frame_indices);
+    stage.bbox_norm_coords = std::move(boxes);
+    stage.flat_scores = any_scores ? std::move(scores) : std::vector<float>();
+    stage.flat_class_ids = any_class_ids ? std::move(class_ids) : std::vector<int32_t>();
+    stage.detection_source = std::move(detection_source);
+    stage.detection_reason = std::move(detection_reason);
+    stage.n_detections = std::move(parent_counts);
+    stage.has_scores = any_scores;
+    stage.has_class_ids = any_class_ids;
+    stage.is_loaded = true;
+
+    cacheDetectionStage(std::move(stage), DetectionDataset::RefinedRoot);
+    if (!applyDetectionDataset(data_.refined_root_dataset,
+                               DetectionDataset::RefinedRoot)) {
+        return false;
+    }
+    std::cout << "  Using clipped refined collection '"
+              << clipped_resolver_.collectionId()
+              << "' as primary detections ("
+              << data_.bbox_norm_coords.size() << " boxes over "
+              << data_.total_frames << " parent frames)" << std::endl;
+    return true;
 }
 
 bool ZarrDetectionLoader::loadDetectionRunFromGroup(
@@ -1770,4 +2033,3 @@ bool ZarrDetectionLoader::loadRefinedDetectRuns(const ts::kvstore::KvStore& stor
               << "' does not contain interpolated outputs" << std::endl;
     return false;
 }
-

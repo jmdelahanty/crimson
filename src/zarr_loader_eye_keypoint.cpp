@@ -38,6 +38,9 @@ bool ZarrDetectionLoader::loadKeypointHeadingData(const ts::kvstore::KvStore& st
     data_.eye_mask_roi_count = 0;
     data_.eye_mask_height = 0;
     data_.eye_mask_width = 0;
+    data_.eye_masks_from_unified_subject_masks = false;
+    data_.eye_mask_source_channels = {0, 1};
+    data_.eye_mask_source_channel_available = {1, 1};
 
     // Clear refined keypoint quality fields
     data_.is_refined_keypoints = false;
@@ -922,45 +925,172 @@ bool ZarrDetectionLoader::loadRefinedEyeMaskData(const ts::kvstore::KvStore& sto
     data_.eye_mask_feret_axes_major.clear();
     data_.eye_mask_feret_axes_minor.clear();
     data_.eye_masks_have_feret_axes = false;
+    data_.eye_masks_from_unified_subject_masks = false;
+    data_.eye_mask_source_channels = {0, 1};
+    data_.eye_mask_source_channel_available = {1, 1};
 
     if (data_.layout != ZarrLayoutType::kPaletteRuns) {
         return false;
     }
 
     std::string latest_run;
-    if (auto group_attrs = readAttrsAny(store, "refined_eye_masks_runs")) {
-        latest_run = extractLatestRunName(*group_attrs);
-    }
+    std::string run_base;
+    bool from_unified_subject_masks = false;
+    std::array<size_t, 2> source_channels = {0, 1};
+    std::array<uint8_t, 2> source_channel_available = {1, 1};
 
-    if (latest_run.empty() && !root_path_.empty()) {
-        auto fs_candidates = collect_runs_fs(
-            root_path_,
-            "refined_eye_masks_runs",
-            {"masks_roi"});
-        if (!fs_candidates.empty()) {
-            latest_run = fs_candidates.back();
+    auto parseMaskLabelsFromAttrs = [](const json& attrs) -> std::vector<std::string> {
+        std::vector<std::string> labels;
+        if (!attrs.contains("mask_labels") || !attrs["mask_labels"].is_array()) {
+            return labels;
         }
-    }
+        const auto& raw_labels = attrs["mask_labels"];
+        labels.reserve(raw_labels.size());
+        for (const auto& item : raw_labels) {
+            if (item.is_string()) {
+                labels.push_back(item.get<std::string>());
+            }
+        }
+        return labels;
+    };
 
-    if (latest_run.empty()) {
-        return false;
-    }
+    auto findLabelIndex = [](const std::vector<std::string>& labels,
+                             std::initializer_list<const char*> aliases)
+        -> std::optional<size_t> {
+        for (size_t i = 0; i < labels.size(); ++i) {
+            std::string lowered = labels[i];
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) {
+                               return static_cast<char>(std::tolower(c));
+                           });
+            for (const char* alias : aliases) {
+                if (lowered == alias) {
+                    return i;
+                }
+            }
+        }
+        return std::nullopt;
+    };
 
-    std::string run_base = "refined_eye_masks_runs/" + latest_run + "/";
+    auto tryResolveUnifiedSubjectMaskRun = [&]() -> bool {
+        std::string candidate_run;
+        if (auto group_attrs = readAttrsAny(store, "refined_subject_masks_runs")) {
+            candidate_run = extractLatestRunName(*group_attrs);
+        }
+
+        if (candidate_run.empty() && !root_path_.empty()) {
+            auto fs_candidates = collect_runs_fs(
+                root_path_,
+                "refined_subject_masks_runs",
+                {"masks_roi"});
+            if (!fs_candidates.empty()) {
+                candidate_run = fs_candidates.back();
+            }
+        }
+
+        if (candidate_run.empty()) {
+            return false;
+        }
+
+        const std::string candidate_base =
+            "refined_subject_masks_runs/" + candidate_run + "/";
+        auto run_attrs = readAttrsAny(store, candidate_base);
+        if (!run_attrs.has_value()) {
+            std::cout << "[EYE_MASK_WARNING] refined_subject_masks run '"
+                      << candidate_run
+                      << "' missing attrs; falling back to refined_eye_masks_runs."
+                      << std::endl;
+            return false;
+        }
+
+        std::vector<std::string> labels = parseMaskLabelsFromAttrs(*run_attrs);
+        if (labels.empty()) {
+            std::cout << "[EYE_MASK_WARNING] refined_subject_masks run '"
+                      << candidate_run
+                      << "' missing mask_labels attrs; falling back to refined_eye_masks_runs."
+                      << std::endl;
+            return false;
+        }
+
+        auto left_index = findLabelIndex(labels, {"eye_left", "left_eye"});
+        auto right_index = findLabelIndex(labels, {"eye_right", "right_eye"});
+        if (!left_index.has_value() || !right_index.has_value()) {
+            return false;
+        }
+
+        std::vector<uint8_t> available_channels;
+        bool available_loaded =
+            readBoolArray(store, candidate_base + "available_channels", available_channels);
+        if (!available_loaded) {
+            available_channels.assign(labels.size(), 1);
+        } else if (available_channels.size() < labels.size()) {
+            available_channels.resize(labels.size(), 0);
+        }
+
+        const bool left_available =
+            *left_index < available_channels.size() &&
+            available_channels[*left_index] != 0;
+        const bool right_available =
+            *right_index < available_channels.size() &&
+            available_channels[*right_index] != 0;
+        if (!left_available || !right_available) {
+            std::cout << "[EYE_MASK_WARNING] refined_subject_masks run '"
+                      << candidate_run
+                      << "' has eye_left/eye_right labels but one or both are unavailable; "
+                      << "falling back to refined_eye_masks_runs." << std::endl;
+            return false;
+        }
+
+        latest_run = candidate_run;
+        run_base = candidate_base;
+        from_unified_subject_masks = true;
+        source_channels = {*left_index, *right_index};
+        source_channel_available = {1, 1};
+        return true;
+    };
+
+    if (!tryResolveUnifiedSubjectMaskRun()) {
+        if (auto group_attrs = readAttrsAny(store, "refined_eye_masks_runs")) {
+            latest_run = extractLatestRunName(*group_attrs);
+        }
+
+        if (latest_run.empty() && !root_path_.empty()) {
+            auto fs_candidates = collect_runs_fs(
+                root_path_,
+                "refined_eye_masks_runs",
+                {"masks_roi"});
+            if (!fs_candidates.empty()) {
+                latest_run = fs_candidates.back();
+            }
+        }
+
+        if (latest_run.empty()) {
+            return false;
+        }
+
+        run_base = "refined_eye_masks_runs/" + latest_run + "/";
+        from_unified_subject_masks = false;
+        source_channels = {0, 1};
+        source_channel_available = {1, 1};
+    }
 
     std::vector<int32_t> mask_frame_indices;
     if (!readInt32Array(store, run_base + "frame_indices", mask_frame_indices)) {
-        std::cout << "[EYE_MASK_WARNING] refined_eye_masks run '" << latest_run
-                  << "' missing frame_indices; skipping mask overlay." << std::endl;
-        return false;
-    }
-    if (mask_frame_indices.size() != roi_count) {
-        std::cout << "[EYE_MASK_WARNING] refined_eye_masks run '" << latest_run
-                  << "' frame_indices size (" << mask_frame_indices.size()
-                  << ") does not match keypoint ROI count (" << roi_count << ")." << std::endl;
-        if (mask_frame_indices.empty()) {
+        if (!from_unified_subject_masks) {
+            std::cout << "[EYE_MASK_WARNING] refined_eye_masks run '" << latest_run
+                      << "' missing frame_indices; skipping mask overlay." << std::endl;
             return false;
         }
+        std::cout << "[EYE_MASK_WARNING] refined_subject_masks run '" << latest_run
+                  << "' missing optional frame_indices; assuming ROI row order matches keypoints."
+                  << std::endl;
+    }
+    if (!mask_frame_indices.empty() && mask_frame_indices.size() != roi_count) {
+        std::cout << "[EYE_MASK_WARNING] "
+                  << (from_unified_subject_masks ? "refined_subject_masks" : "refined_eye_masks")
+                  << " run '" << latest_run
+                  << "' frame_indices size (" << mask_frame_indices.size()
+                  << ") does not match keypoint ROI count (" << roi_count << ")." << std::endl;
     }
 
     auto masks_store_result =
@@ -989,15 +1119,35 @@ bool ZarrDetectionLoader::loadRefinedEyeMaskData(const ts::kvstore::KvStore& sto
                   << "' has empty dimensions; skipping." << std::endl;
         return false;
     }
+    if (source_channels[0] >= channel_dim || source_channels[1] >= channel_dim) {
+        std::cout << "[EYE_MASK_WARNING] "
+                  << (from_unified_subject_masks ? "refined_subject_masks" : "refined_eye_masks")
+                  << " run '" << latest_run
+                  << "' does not contain required eye source channels (channels="
+                  << channel_dim << ", left=" << source_channels[0]
+                  << ", right=" << source_channels[1] << "); skipping."
+                  << std::endl;
+        return false;
+    }
+    if (!from_unified_subject_masks) {
+        source_channel_available = {
+            static_cast<uint8_t>(channel_dim > source_channels[0] ? 1 : 0),
+            static_cast<uint8_t>(channel_dim > source_channels[1] ? 1 : 0)};
+    }
 
     data_.mask_chunk_cache.clear();
     data_.eye_masks_store = masks_store_result.value();
-    data_.eye_masks_run_name = latest_run;
+    data_.eye_masks_run_name =
+        (from_unified_subject_masks ? "refined_subject_masks_runs/" : "refined_eye_masks_runs/") +
+        latest_run;
     data_.eye_masks_loaded = true;
     data_.has_eye_masks = true;
     data_.eye_mask_roi_count = roi_dim;
     data_.eye_mask_height = mask_rows;
     data_.eye_mask_width = mask_cols;
+    data_.eye_masks_from_unified_subject_masks = from_unified_subject_masks;
+    data_.eye_mask_source_channels = source_channels;
+    data_.eye_mask_source_channel_available = source_channel_available;
     data_.eye_mask_chunk_rows = 0;
     auto chunk_layout_result = data_.eye_masks_store.chunk_layout();
     if (chunk_layout_result.ok()) {
@@ -1084,15 +1234,26 @@ bool ZarrDetectionLoader::loadRefinedEyeMaskData(const ts::kvstore::KvStore& sto
         return true;
     };
 
-    bool feret_major_ok =
-        loadFeretAxes("feret_axes_major", data_.eye_mask_feret_axes_major);
-    bool feret_minor_ok =
-        loadFeretAxes("feret_axes_minor", data_.eye_mask_feret_axes_minor);
-    data_.eye_masks_have_feret_axes = feret_major_ok && feret_minor_ok;
+    if (!from_unified_subject_masks) {
+        bool feret_major_ok =
+            loadFeretAxes("feret_axes_major", data_.eye_mask_feret_axes_major);
+        bool feret_minor_ok =
+            loadFeretAxes("feret_axes_minor", data_.eye_mask_feret_axes_minor);
+        data_.eye_masks_have_feret_axes = feret_major_ok && feret_minor_ok;
+    }
 
-    std::cout << "  Refined eye mask run '" << latest_run
-              << "' loaded (" << channel_dim << " channels, "
-              << mask_cols << "x" << mask_rows << " masks)" << std::endl;
+    if (from_unified_subject_masks) {
+        std::cout << "  Refined subject mask run '" << latest_run
+                  << "' loaded for eye overlay (eye_left channel "
+                  << source_channels[0] << ", eye_right channel "
+                  << source_channels[1] << ", " << channel_dim
+                  << " total channels, " << mask_cols << "x" << mask_rows
+                  << " masks)" << std::endl;
+    } else {
+        std::cout << "  Refined eye mask run '" << latest_run
+                  << "' loaded (" << channel_dim << " channels, "
+                  << mask_cols << "x" << mask_rows << " masks)" << std::endl;
+    }
     return true;
 }
 
@@ -1352,13 +1513,20 @@ bool ZarrDetectionLoader::ensureEyeMaskChunk(size_t chunk_id,
         const auto roi_offset =
             stride_roi * static_cast<ts::Index>(roi);
         const uint8_t* roi_ptr = base_ptr + roi_offset;
-        for (size_t channel = 0; channel < std::min<size_t>(channels, 2); ++channel) {
-            auto& indices_vec = entry.pixel_indices[roi][channel];
+        for (size_t eye = 0; eye < 2; ++eye) {
+            auto& indices_vec = entry.pixel_indices[roi][eye];
             indices_vec.clear();
+            if (data_.eye_mask_source_channel_available[eye] == 0) {
+                continue;
+            }
+            size_t source_channel = data_.eye_mask_source_channels[eye];
+            if (source_channel >= channels) {
+                continue;
+            }
             indices_vec.reserve(256);
 
             const auto channel_offset =
-                stride_channel * static_cast<ts::Index>(channel);
+                stride_channel * static_cast<ts::Index>(source_channel);
             const uint8_t* channel_ptr = roi_ptr + channel_offset;
             for (size_t r = 0; r < rows; ++r) {
                 const auto row_offset =
@@ -1487,4 +1655,3 @@ bool ZarrDetectionLoader::populateEyeMaskEntry(
     }
     return out_mask.valid;
 }
-

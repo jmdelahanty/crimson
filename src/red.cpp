@@ -1046,6 +1046,8 @@ int main(int argc, char **argv) {
     // gui states, todo: bundle this later
     std::time_t last_saved = static_cast<std::time_t>(-1);
     bool video_loaded = false;
+    std::string current_clipped_video_path;
+    std::shared_ptr<const std::vector<int64_t>> current_clipped_frame_map;
     bool cpu_buffer_toggle = true;
     bool plot_keypoints_flag = false;
     bool show_keypoint_markers = true;
@@ -1201,6 +1203,142 @@ int main(int argc, char **argv) {
         }
     };
 
+    auto stopCameraDecoders = [&]() {
+        if (decoder_threads.empty() && demuxers.empty() && scene->num_cams == 0) {
+            return;
+        }
+        dc_context->stop_flag = true;
+        for (auto& thread : decoder_threads) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+        decoder_threads.clear();
+
+        for (const auto& camera_name : camera_names) {
+            window_need_decoding[camera_name].store(false);
+            latest_decoded_frame[camera_name].store(-1);
+            window_was_decoding[camera_name] = false;
+        }
+
+        demuxers.clear();
+        camera_names.clear();
+        is_view_focused.clear();
+        render_release_scene_memory(scene);
+        video_loaded = false;
+        input_is_imgs = false;
+        current_clipped_video_path.clear();
+        current_clipped_frame_map.reset();
+        dc_context->stop_flag = false;
+        dc_context->decoding_flag = false;
+        dc_context->total_num_frame = int(INT_MAX);
+        dc_context->estimated_num_frames = 0;
+    };
+
+    auto loadClippedVideoForParentFrame = [&](int parent_frame) -> bool {
+        if (!zarr_loaded || !zarr_loader.hasClippedCollection()) {
+            return true;
+        }
+        const auto* row = zarr_loader.resolveClippedFrame(parent_frame);
+        if (row == nullptr) {
+            std::cout << "[Zarr] No clipped frame-run mapping for parent frame "
+                      << parent_frame << std::endl;
+            return false;
+        }
+        const auto* selected =
+            zarr_loader.getClippedResolver().selectedRun(row->selected_run_index);
+        if (selected == nullptr || selected->video_path.empty()) {
+            std::cout << "[Zarr] Clipped mapping has no source video for parent frame "
+                      << parent_frame << std::endl;
+            return false;
+        }
+
+        auto resolved_video_opt = ResolveAffiliatedVideoPath(
+            selected->video_path,
+            zarr_loader.getArchivePath());
+        if (!resolved_video_opt.has_value()) {
+            std::cout << "[Zarr] Could not resolve clipped source video path: "
+                      << selected->video_path << std::endl;
+            return false;
+        }
+
+        const std::string resolved_video = resolved_video_opt->string();
+        if (video_loaded && current_clipped_video_path == resolved_video) {
+            return true;
+        }
+
+        if (video_loaded || !decoder_threads.empty() || scene->num_cams != 0) {
+            stopCameraDecoders();
+        }
+
+        try {
+            input_is_imgs = false;
+            camera_names.clear();
+            demuxers.clear();
+            is_view_focused.clear();
+
+            std::string camera_name = "Cam" + selected->camera_serial +
+                                      "_" + selected->clip_id;
+            camera_names.push_back(camera_name);
+            window_need_decoding[camera_name].store(true);
+            window_was_decoding[camera_name] = true;
+            latest_decoded_frame[camera_name].store(-1);
+
+            std::map<std::string, std::string> ffmpeg_options;
+            demuxers.push_back(
+                std::make_unique<FFmpegDemuxer>(resolved_video.c_str(), ffmpeg_options));
+
+            dc_context->seek_interval =
+                static_cast<int>(demuxers[0]->FindKeyFrameInterval());
+            video_fps = demuxers[0]->GetFramerate();
+            scene->num_cams = 1;
+            scene->cameras.resize(scene->num_cams);
+            scene->cameras[0].image_width = demuxers[0]->GetWidth();
+            scene->cameras[0].image_height = demuxers[0]->GetHeight();
+            render_allocate_scene_memory(scene, label_buffer_size);
+
+            current_clipped_video_path = resolved_video;
+            current_clipped_frame_map =
+                std::make_shared<const std::vector<int64_t>>(
+                    selected->parent_frame_by_clip_local);
+            scene->cameras[0].seek_context.frame_number_map =
+                current_clipped_frame_map;
+
+            const size_t total_parent_frames = zarr_loader.getTotalFrames();
+            dc_context->total_num_frame = static_cast<int>(std::min<size_t>(
+                total_parent_frames,
+                static_cast<size_t>(std::numeric_limits<int>::max())));
+            dc_context->estimated_num_frames =
+                std::max(0, dc_context->total_num_frame - 1);
+
+            decoder_threads.push_back(std::thread(
+                &decoder_process, dc_context, demuxers[0].get(), camera_names[0],
+                scene->cameras[0].display_buffer, scene->size_of_buffer,
+                &scene->cameras[0].seek_context, scene->use_cpu_buffer));
+            is_view_focused.push_back(false);
+            video_loaded = true;
+
+            std::filesystem::path inferred_root =
+                InferRecordingRootPath(*resolved_video_opt, zarr_loader.getArchivePath());
+            if (!inferred_root.empty()) {
+                root_dir = inferred_root.string();
+                skeleton_dir = root_dir;
+            }
+
+            std::cout << "[Zarr] Loaded clipped video for parent frame "
+                      << parent_frame << " -> " << selected->clip_id
+                      << " local frame " << row->clip_local_frame_index
+                      << ": " << resolved_video << std::endl;
+            loadCameraCalibrationsForCurrentMedia();
+            return true;
+        } catch (const std::exception& e) {
+            std::cerr << "[Zarr] Failed to load clipped source video: "
+                      << e.what() << std::endl;
+            stopCameraDecoders();
+            return false;
+        }
+    };
+
     auto tryAutoLoadAffiliatedVideoFromZarr = [&](const char* trigger_label) {
         if (!zarr_loaded) {
             return;
@@ -1208,6 +1346,15 @@ int main(int argc, char **argv) {
         if (video_loaded || !decoder_threads.empty()) {
             std::cout << "[Zarr] Skipping affiliated video auto-load (" << trigger_label
                       << "): media already loaded" << std::endl;
+            return;
+        }
+
+        if (zarr_loader.hasClippedCollection()) {
+            if (loadClippedVideoForParentFrame(
+                    std::max(0, ps.to_display_frame_number))) {
+                std::cout << "[Zarr] Auto-loaded clipped collection media ("
+                          << trigger_label << ")" << std::endl;
+            }
             return;
         }
 
@@ -1629,13 +1776,39 @@ int main(int argc, char **argv) {
 
     auto seekToFrame = [&](int target_frame, bool prefer_buffer_when_paused,
                            bool force_inaccurate = false) {
+        const bool use_clipped_timeline =
+            zarr_loaded && zarr_loader.hasClippedCollection();
+        int max_frame = std::max(0, dc_context->total_num_frame - 1);
+        if (use_clipped_timeline && zarr_loader.getTotalFrames() > 0) {
+            max_frame = static_cast<int>(std::min<size_t>(
+                zarr_loader.getTotalFrames() - 1,
+                static_cast<size_t>(std::numeric_limits<int>::max())));
+        }
+        const int clamped_frame = std::clamp(target_frame, 0, max_frame);
+        const bool seek_accurate = !force_inaccurate && !ps.play_video;
+        int decoder_seek_frame = clamped_frame;
+
+        if (use_clipped_timeline) {
+            if (!loadClippedVideoForParentFrame(clamped_frame)) {
+                return;
+            }
+            const auto* clipped_row =
+                zarr_loader.resolveClippedFrame(clamped_frame);
+            if (clipped_row == nullptr ||
+                clipped_row->clip_local_frame_index < 0 ||
+                clipped_row->clip_local_frame_index >
+                    std::numeric_limits<int>::max()) {
+                std::cout << "[Zarr] Could not resolve clip-local seek frame for parent frame "
+                          << clamped_frame << std::endl;
+                return;
+            }
+            decoder_seek_frame =
+                static_cast<int>(clipped_row->clip_local_frame_index);
+        }
+
         if (scene->num_cams <= 0) {
             return;
         }
-
-        const int max_frame = std::max(0, dc_context->total_num_frame - 1);
-        const int clamped_frame = std::clamp(target_frame, 0, max_frame);
-        const bool seek_accurate = !force_inaccurate && !ps.play_video;
 
         // Drop duplicate requests while an equivalent seek is still in flight.
         const bool seek_in_flight =
@@ -1724,11 +1897,13 @@ int main(int argc, char **argv) {
         }
 
         // Fire camera seeks (returns immediately)
-        initiate_camera_seeks(scene, clamped_frame, seek_progress.seek_id, seek_accurate);
+        initiate_camera_seeks(scene, decoder_seek_frame,
+                              seek_progress.seek_id, seek_accurate);
 
         if (crimson_seek_debug_logs_enabled()) std::cout << "[Seek] id=" << seek_progress.seek_id
                   << " initiated cameras=" << scene->num_cams
                   << " frame=" << clamped_frame
+                  << " decode_frame=" << decoder_seek_frame
                   << " accurate=" << (seek_accurate ? "true" : "false")
                   << std::endl;
     };
@@ -3224,7 +3399,9 @@ int main(int argc, char **argv) {
                     (zarr_loader.getActiveDetectionDataset() ==
                      ZarrDetectionLoader::DetectionDataset::RawDetect);
                 const bool dataset_allows_bbox_edit =
-                    zarr_loader.hasDetectionData() && !active_dataset_is_raw_detect;
+                    zarr_loader.hasDetectionData() &&
+                    !active_dataset_is_raw_detect &&
+                    !zarr_loader.hasClippedCollection();
                 if (!dataset_allows_bbox_edit) {
                     g_zarr_bbox_edit_state.draw_mode = false;
                     g_zarr_bbox_edit_state.cancelDraw();
@@ -3365,7 +3542,11 @@ int main(int argc, char **argv) {
 
 	                ImGui::Separator();
 	                ImGui::Text("BBox Edit (in-memory):");
-                if (!dataset_allows_bbox_edit) {
+                if (zarr_loader.hasClippedCollection()) {
+                    ImGui::TextColored(
+                        ImVec4(0.95f, 0.65f, 0.25f, 1.0f),
+                        "Read-only: clipped Palette collections do not yet support manual write routing.");
+                } else if (!dataset_allows_bbox_edit) {
                     ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.25f, 1.0f),
                                        "Read-only: Zarr Raw Detect (read-only) cannot be edited.");
                 }
@@ -3607,17 +3788,25 @@ int main(int argc, char **argv) {
 
             if (zarr_loaded && zarr_loader.hasEyeMasks()) {
                 ImGui::Separator();
-                ImGui::Text("Eye Mask Overlay:");
+                ImGui::Text(zarr_loader.eyeMasksFromUnifiedSubjectMasks()
+                                ? "Unified Subject-Mask Eye Overlay:"
+                                : "Eye Mask Overlay:");
                 if (kEyeMaskDebugLoggingEnabled && eye_mask_debug_logged_toggle_disabled) {
                     eyeMaskDebugLog("Eye mask overlay toggle re-enabled; attempting to draw masks.");
                     eye_mask_debug_logged_toggle_disabled = false;
                 }
-                ImGui::Checkbox("Show refined eye masks", &show_eye_masks);
+                ImGui::Checkbox(zarr_loader.eyeMasksFromUnifiedSubjectMasks()
+                                    ? "Show unified refined eye masks"
+                                    : "Show refined eye masks",
+                                &show_eye_masks);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Visualize refined eye masks as semi-transparent overlays.");
+                    ImGui::SetTooltip(
+                        zarr_loader.eyeMasksFromUnifiedSubjectMasks()
+                            ? "Visualize eye_left and eye_right from refined_subject_masks_runs."
+                            : "Visualize refined eye masks as semi-transparent overlays.");
                 }
                 if (!zarr_loader.getEyeMaskRunName().empty()) {
-                    ImGui::Text("  Eye mask run: %s",
+                    ImGui::Text("  Mask source: %s",
                                 zarr_loader.getEyeMaskRunName().c_str());
                 }
                 if (zarr_loader.activeDatasetHasSyntheticDetections()) {
@@ -4520,7 +4709,9 @@ int main(int argc, char **argv) {
                             (zarr_loader.getActiveDetectionDataset() ==
                              ZarrDetectionLoader::DetectionDataset::RawDetect);
                         const bool dataset_allows_bbox_edit_for_input =
-                            zarr_loader.hasDetectionData() && !active_dataset_is_raw_detect_for_input;
+                            zarr_loader.hasDetectionData() &&
+                            !active_dataset_is_raw_detect_for_input &&
+                            !zarr_loader.hasClippedCollection();
                         const bool draw_mode_active_for_current_frame =
                             g_zarr_bbox_edit_state.draw_mode;
                         const bool has_bbox_selection_for_current_frame =
@@ -4924,7 +5115,9 @@ int main(int argc, char **argv) {
                                 (zarr_loader.getActiveDetectionDataset() ==
                                  ZarrDetectionLoader::DetectionDataset::RawDetect);
                             const bool dataset_allows_bbox_edit =
-                                zarr_loader.hasDetectionData() && !active_dataset_is_raw_detect;
+                                zarr_loader.hasDetectionData() &&
+                                !active_dataset_is_raw_detect &&
+                                !zarr_loader.hasClippedCollection();
                             if (!dataset_allows_bbox_edit) {
                                 g_zarr_bbox_edit_state.draw_mode = false;
                                 g_zarr_bbox_edit_state.cancelDraw();

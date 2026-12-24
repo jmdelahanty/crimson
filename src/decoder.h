@@ -6,7 +6,9 @@
 #include "NvDecoder.h"
 #include <cuda.h>
 #include <cstddef>
+#include <memory>
 #include <opencv2/opencv.hpp>
+#include <vector>
 struct SeekInfo {
     bool use_seek;
     bool seek_done;
@@ -14,6 +16,7 @@ struct SeekInfo {
     bool seek_accurate;
     uint64_t seek_id;           // generation set by requester
     uint64_t settled_seek_id;   // generation echoed back on completion
+    std::shared_ptr<const std::vector<int64_t>> frame_number_map;
 };
 
 enum class PictureBufferFormat {

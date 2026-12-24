@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -191,10 +192,43 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
             if (seek_info->use_seek) {
                 return false;
             }
-            seek_info->seek_frame = settled_frame;
+            uint64_t published_frame = settled_frame;
+            const auto& frame_number_map = seek_info->frame_number_map;
+            if (frame_number_map &&
+                settled_frame < frame_number_map->size()) {
+                const int64_t mapped =
+                    (*frame_number_map)[static_cast<size_t>(settled_frame)];
+                if (mapped >= 0) {
+                    published_frame = static_cast<uint64_t>(mapped);
+                }
+            }
+            seek_info->seek_frame = published_frame;
             seek_info->settled_seek_id = active_seek_id;
             seek_info->seek_done = true;
             return true;
+        };
+        auto publishFrameNumber = [&](int64_t local_frame) -> int {
+            if (local_frame < 0) {
+                return -1;
+            }
+            std::shared_ptr<const std::vector<int64_t>> frame_number_map;
+            {
+                std::lock_guard<std::mutex> lock(g_seek_info_mutex);
+                frame_number_map = seek_info->frame_number_map;
+            }
+            int64_t published_frame = local_frame;
+            if (frame_number_map &&
+                static_cast<size_t>(local_frame) < frame_number_map->size()) {
+                const int64_t mapped =
+                    (*frame_number_map)[static_cast<size_t>(local_frame)];
+                if (mapped >= 0) {
+                    published_frame = mapped;
+                }
+            }
+            if (published_frame > std::numeric_limits<int>::max()) {
+                return std::numeric_limits<int>::max();
+            }
+            return static_cast<int>(published_frame);
         };
         auto mapTimestampToFrameNumber = [&](int64_t timestamp,
                                              int64_t fallback_frame) -> int64_t {
@@ -495,7 +529,7 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
             nFrame = static_cast<int>(settled_seek_frame);
             if (nFrameReturned > 0) {
                 latest_decoded_frame[cam_name].store(
-                    static_cast<int>(settled_seek_frame));
+                    publishFrameNumber(static_cast<int64_t>(settled_seek_frame)));
             } else {
                 // No decoded frame is currently queued for display after this
                 // seek operation, so keep latest_decoded_frame invalid until a
@@ -612,7 +646,9 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
                     if (mapped_frame_num < 0) {
                         mapped_frame_num = nFrame;
                     }
-                    const int assigned_frame_num = static_cast<int>(mapped_frame_num);
+                    const int64_t local_frame_num = mapped_frame_num;
+                    const int assigned_frame_num =
+                        publishFrameNumber(local_frame_num);
                     const PictureBufferFormat slot_format =
                         display_buffer[buffer_head].format;
                     const int slot_pitch =
@@ -665,7 +701,8 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
                         latest_decoded_frame[cam_name].store(assigned_frame_num);
                         if (pending_seek_done) {
                             const bool marked =
-                                mark_seek_done(static_cast<uint64_t>(assigned_frame_num));
+                                mark_seek_done(static_cast<uint64_t>(
+                                    std::max<int64_t>(0, local_frame_num)));
                             if (pending_seek_was_accurate) {
                                 if (crimson_seek_debug_logs_enabled()) std::cout << "[SeekAccurate] cam=" << cam_name
                                           << " request id=" << pending_seek_id
@@ -704,7 +741,8 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
                         latest_decoded_frame[cam_name].store(assigned_frame_num);
                         if (pending_seek_done) {
                             const bool marked =
-                                mark_seek_done(static_cast<uint64_t>(assigned_frame_num));
+                                mark_seek_done(static_cast<uint64_t>(
+                                    std::max<int64_t>(0, local_frame_num)));
                             if (pending_seek_was_accurate) {
                                 if (crimson_seek_debug_logs_enabled()) std::cout << "[SeekAccurate] cam=" << cam_name
                                           << " request id=" << pending_seek_id
@@ -739,7 +777,9 @@ void decoder_process(DecoderContext *dc_context, FFmpegDemuxer *demuxer,
                                   << " buffer_head=" << buffer_head << std::endl;
                         --seek_debug_frames_to_log;
                     }
-                    nFrame = assigned_frame_num + 1;
+                    nFrame = static_cast<int>(std::min<int64_t>(
+                        local_frame_num + 1,
+                        std::numeric_limits<int>::max()));
                     buffer_head = (buffer_head + 1) % size_of_buffer;
                     // for debugging purpose
                     if (!demux_success) {
