@@ -158,6 +158,83 @@ bool testMissingValues() {
   return true;
 }
 
+bool testQaGateRule() {
+  using namespace crimson::timeline;
+  CHECK(eyeAngleQaGateForField("left_eye_angle_deg_smoothed") ==
+        EyeAngleQaGate::LeftEye);
+  CHECK(eyeAngleQaGateForField("right_gaze_signed_deg") ==
+        EyeAngleQaGate::RightEye);
+  CHECK(eyeAngleQaGateForField("mean_eye_vergence_gaze_deg") ==
+        EyeAngleQaGate::BothEyes);
+  CHECK(eyeAngleQaGateForField("version_deg") == EyeAngleQaGate::BothEyes);
+  CHECK(eyeAngleQaGateForField("left_centroid_deg") ==
+        EyeAngleQaGate::BodyFrame);
+  CHECK(eyeAngleQaGateForField("heading_deg") == EyeAngleQaGate::BodyFrame);
+
+  struct Case {
+    bool valid_frame;
+    uint16_t reasons;
+    bool both, left, right, body;
+  };
+  for (const auto& item : {
+           Case{true, 0, true, true, true, true},
+           Case{true, 64, true, true, true, true},       // keypoint fallback
+           Case{false, 1, false, true, true, true},      // detection only
+           Case{false, 2, false, false, false, false},   // no body frame
+           Case{false, 4, false, false, true, true},     // left ellipse
+           Case{false, 8, false, true, false, true},     // right ellipse
+           Case{false, 12, false, false, false, true},   // both ellipses
+           Case{false, 16, false, false, false, false},  // several detections
+           Case{false, 32, false, false, false, false},  // no detection
+           Case{false, 0, false, false, false, false},   // absent QA
+           Case{false, 64, false, false, false, false},  // no failure reason
+           Case{true, 128, false, false, false, false},  // unknown reason
+       }) {
+    const auto valid = [&](EyeAngleQaGate gate) {
+      return eyeAngleQaSampleValid(gate, item.valid_frame, item.reasons);
+    };
+    CHECK(valid(EyeAngleQaGate::BothEyes) == item.both);
+    CHECK(valid(EyeAngleQaGate::LeftEye) == item.left);
+    CHECK(valid(EyeAngleQaGate::RightEye) == item.right);
+    CHECK(valid(EyeAngleQaGate::BodyFrame) == item.body);
+  }
+  return true;
+}
+
+// Palette stores NaN wherever an unsmoothed channel's QA is not valid, so on
+// intact data the gate changes nothing. Smoothed channels are the exception:
+// the boxcar leaves finite values beside valid samples, and those are hidden.
+bool testQaGateOnIntactData() {
+  using namespace crimson::timeline;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const EyeAngleTimelineFrameQa qa{{1, 1, 0, 0, 1, 1}, {0, 64, 8, 32, 0, 0}};
+  const std::vector<EyeAngleTimelineFieldSeries> stored = {
+      {"left_eye_angle_deg", {1, 0, 3, nan, 5, 6}},
+      {"right_eye_angle_deg_smoothed", {1, 2, nan, nan, 5, 6}},
+      {"vergence_eye_angle_deg", {2, 4, nan, nan, 10, 12}}};
+  auto gated = stored;
+  auto counts = maskEyeAngleTimelineFields(qa, &gated);
+  CHECK(counts.masked_samples == 0);
+  CHECK(counts.unexplained_frames == 0);
+  const EyeAngleTimelineRequest request{"eye_frame", 0, 5, 3, 8, 100.0};
+  const auto before =
+      buildEyeAngleTimelineWindow(makeDescriptor(6), request, 0, {}, stored);
+  const auto after =
+      buildEyeAngleTimelineWindow(makeDescriptor(6), request, 0, {}, gated);
+  CHECK(before.traces.size() == 3 && after.traces.size() == 3);
+  for (size_t index = 0; index < before.traces.size(); ++index) {
+    CHECK(before.traces[index].frames == after.traces[index].frames);
+    CHECK(before.traces[index].values == after.traces[index].values);
+  }
+
+  gated[1].frame_values[2] = 2.0;  // smoothing fill beside a valid sample
+  counts = maskEyeAngleTimelineFields(qa, &gated);
+  CHECK(counts.masked_samples == 1);
+  CHECK(counts.unexplained_frames == 0);
+  CHECK(std::isnan(gated[1].frame_values[2]));
+  return true;
+}
+
 bool testBoundedAsyncBuffer() {
   EyeAngleTimelineBuffer buffer;
   std::string error;
@@ -189,7 +266,8 @@ bool testBoundedAsyncBuffer() {
 
 int main() {
   if (!testContractAndDecimation() || !testPageBounds() ||
-      !testMissingValues() || !testBoundedAsyncBuffer()) {
+      !testMissingValues() || !testQaGateRule() ||
+      !testQaGateOnIntactData() || !testBoundedAsyncBuffer()) {
     return 1;
   }
   std::cout << "eye_angle_timeline_tests: PASS\n";

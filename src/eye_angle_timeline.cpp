@@ -9,6 +9,23 @@
 namespace crimson::timeline {
 namespace {
 
+// reason_codes bits: REASON_CODE_MAP in Palette's
+// fisheye/analysis/eye_angle_kernel.py.
+constexpr uint16_t kReasonDetectionFailure = 1 << 0;
+constexpr uint16_t kReasonHeadingInvalid = 1 << 1;
+constexpr uint16_t kReasonLeftEllipseInvalid = 1 << 2;
+constexpr uint16_t kReasonRightEllipseInvalid = 1 << 3;
+constexpr uint16_t kReasonMultipleDetections = 1 << 4;
+constexpr uint16_t kReasonNoDetection = 1 << 5;
+// Informative only: the body frame came from the keypoints.
+constexpr uint16_t kReasonBodyFrameKeypointFallback = 1 << 6;
+constexpr uint16_t kFailureReasons =
+    kReasonDetectionFailure | kReasonHeadingInvalid |
+    kReasonLeftEllipseInvalid | kReasonRightEllipseInvalid |
+    kReasonMultipleDetections | kReasonNoDetection;
+constexpr uint16_t kKnownReasons =
+    kFailureReasons | kReasonBodyFrameKeypointFallback;
+
 std::string lowerAscii(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(),
                  [](unsigned char character) {
@@ -220,6 +237,80 @@ EyeAngleTraceRole eyeAngleTraceRoleForField(const std::string& field_name) {
     return EyeAngleTraceRole::Right;
   }
   return EyeAngleTraceRole::Other;
+}
+
+// Palette stores valid_left/valid_right for detection rows only: its
+// FRAME_QA_CHANNELS (fisheye/shared/eye_angle_schema.py) are
+// major_axis_marginal, reason_codes and valid_frame, and the per-eye columns of
+// frame_qa are zero padding. valid_frame means both eyes are valid, so per-eye
+// validity at a frame comes from reason_codes, following
+// fisheye/analysis/eye_angle_kernel.py:
+//   valid_left  = left ellipse usable  && body frame valid
+//   valid_right = right ellipse usable && body frame valid
+//   valid_frame = valid_left && valid_right && detection succeeded
+// Centroid and heading channels need only the body frame.
+EyeAngleQaGate eyeAngleQaGateForField(const std::string& field_name) {
+  const auto role = eyeAngleTraceRoleForField(field_name);
+  const std::string lower = lowerAscii(field_name);
+  if (lower.find("centroid") != std::string::npos ||
+      lower.find("heading") != std::string::npos) {
+    return EyeAngleQaGate::BodyFrame;
+  }
+  if (role == EyeAngleTraceRole::Left) {
+    return EyeAngleQaGate::LeftEye;
+  }
+  if (role == EyeAngleTraceRole::Right) {
+    return EyeAngleQaGate::RightEye;
+  }
+  return EyeAngleQaGate::BothEyes;
+}
+
+bool eyeAngleQaSampleValid(EyeAngleQaGate gate, bool valid_frame,
+                           uint16_t reason_codes) {
+  if ((reason_codes & ~kKnownReasons) != 0 ||
+      (!valid_frame && (reason_codes & kFailureReasons) == 0)) {
+    return false;
+  }
+  constexpr uint16_t no_body_frame =
+      kReasonHeadingInvalid | kReasonMultipleDetections | kReasonNoDetection;
+  switch (gate) {
+    case EyeAngleQaGate::BothEyes:
+      return valid_frame;
+    case EyeAngleQaGate::LeftEye:
+      return (reason_codes & (no_body_frame | kReasonLeftEllipseInvalid)) == 0;
+    case EyeAngleQaGate::RightEye:
+      return (reason_codes & (no_body_frame | kReasonRightEllipseInvalid)) == 0;
+    case EyeAngleQaGate::BodyFrame:
+      return (reason_codes & no_body_frame) == 0;
+  }
+  return false;
+}
+
+EyeAngleTimelineQaCounts maskEyeAngleTimelineFields(
+    const EyeAngleTimelineFrameQa& qa,
+    std::vector<EyeAngleTimelineFieldSeries>* fields) {
+  EyeAngleTimelineQaCounts counts;
+  const size_t qa_rows = std::min(qa.valid_frame.size(), qa.reason_codes.size());
+  for (size_t row = 0; row < qa_rows; ++row) {
+    if (qa.valid_frame[row] == 0 &&
+        (qa.reason_codes[row] & kFailureReasons) == 0) {
+      ++counts.unexplained_frames;
+    }
+  }
+  for (auto& field : *fields) {
+    const auto gate = eyeAngleQaGateForField(field.source_name);
+    for (size_t row = 0; row < field.frame_values.size(); ++row) {
+      double& value = field.frame_values[row];
+      if (std::isfinite(value) &&
+          !(row < qa_rows &&
+            eyeAngleQaSampleValid(gate, qa.valid_frame[row] != 0,
+                                  qa.reason_codes[row]))) {
+        value = std::numeric_limits<double>::quiet_NaN();
+        ++counts.masked_samples;
+      }
+    }
+  }
+  return counts;
 }
 
 const EyeAngleTimelineRepresentation* findEyeAngleTimelineRepresentation(

@@ -71,12 +71,36 @@ struct EyeAngleTimelineTrace {
   std::vector<double> values;
 };
 
+// Which stored frame QA governs a plotted field.
+enum class EyeAngleQaGate : uint8_t {
+  BothEyes,
+  LeftEye,
+  RightEye,
+  BodyFrame,
+};
+
+struct EyeAngleTimelineFrameQa {
+  std::vector<uint8_t> valid_frame;
+  std::vector<uint16_t> reason_codes;
+};
+
+struct EyeAngleTimelineQaCounts {
+  // Finite stored samples hidden by QA, summed over the plotted fields. This is
+  // nonzero on intact runs for "_smoothed" fields, because Palette's boxcar
+  // fills up to half a window into invalid frames.
+  size_t masked_samples = 0;
+  // Frames that are not valid but carry no failure reason. Palette never writes
+  // this, so it marks an absent QA chunk or a producer defect.
+  size_t unexplained_frames = 0;
+};
+
 struct EyeAngleTimelineWindow {
   EyeAngleTimelineStatus status = EyeAngleTimelineStatus::Missing;
   EyeAngleTimelineRequest request;
   size_t source_row_count = 0;
   size_t published_point_count = 0;
   std::vector<EyeAngleTimelineTrace> traces;
+  EyeAngleTimelineQaCounts qa;
   std::string error;
 
   bool ready() const {
@@ -123,6 +147,17 @@ class EyeAngleTimelineRepository {
 };
 
 EyeAngleTraceRole eyeAngleTraceRoleForField(const std::string& field_name);
+
+EyeAngleQaGate eyeAngleQaGateForField(const std::string& field_name);
+
+bool eyeAngleQaSampleValid(EyeAngleQaGate gate, bool valid_frame,
+                           uint16_t reason_codes);
+
+// Replaces every value whose governing QA is not valid with NaN. Row 0 of the
+// QA and of every field must be the same frame; rows without QA are not valid.
+EyeAngleTimelineQaCounts maskEyeAngleTimelineFields(
+    const EyeAngleTimelineFrameQa& qa,
+    std::vector<EyeAngleTimelineFieldSeries>* fields);
 
 const EyeAngleTimelineRepresentation* findEyeAngleTimelineRepresentation(
     const EyeAngleTimelineDescriptor& descriptor, const std::string& key);
